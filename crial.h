@@ -23,8 +23,9 @@
  *   (CRIAL_VALUE,       type, name)         for  type name;
  *   (CRIAL_FIXED_ARRAY, type, name)         for  type name[N];
  *   (CRIAL_PTR_ARRAY,   type, name, count)  for  type *name;  pointing to `count`
- *                                                elements (an integer member
- *                                                listed earlier)
+ *                                                elements (an integer member,
+ *                                                listed earlier as its own
+ *                                                CRIAL_VALUE)
  *   (CRIAL_PTR,         type, name)         for  type *name;  pointing to one
  *                                                element, or NULL
  *
@@ -394,8 +395,8 @@ typedef struct {
                             default: 0), \
                    #T "." #field ": CRIAL_FIXED_ARRAY member must be an array of " #type);
 
-/* Reading takes the count from the partly rebuilt object, so the count
- * member must come first. */
+/* The count must be its own CRIAL_VALUE entry, listed before the array:
+ * reading only knows the count once that entry has been read. */
 #define CRIAL_PTR_ARRAY_META(T, type, field, count) \
     { CRIAL_ROW_(T, type, field, CRIAL_FIELD_PTR_ARRAY), \
       .count_offset = offsetof(T, count), \
@@ -577,13 +578,12 @@ static inline unsigned char *crial_bump_alloc(crial_bump_t *b, size_t align, siz
     return out;
 }
 
-/* Reads a PTR_ARRAY's count from the object at base, using the count
- * member's own size and signedness. Fails if it is negative or doesn't fit
- * in a size_t. */
-static inline int crial_read_count(const crial_field_meta_t *fm,
-                                   const unsigned char *base, size_t *out)
+/* Decodes the count of PTR_ARRAY field fm from the bytes at p, using the
+ * count member's own size and signedness. Fails if it is negative or doesn't
+ * fit in a size_t. */
+static inline int crial_decode_count(const crial_field_meta_t *fm,
+                                     const unsigned char *p, size_t *out)
 {
-    const unsigned char *p = base + fm->count_offset;
     long long          s = 0;
     unsigned long long u = 0;
 
@@ -662,11 +662,10 @@ static inline int crial_write_elems(const crial_field_meta_t *fm, const unsigned
     return 1;
 }
 
-/* Copies basic elements to scratch, or skips them if scratch is NULL. */
 static inline int crial_read_size_elems(const crial_field_meta_t *fm, crial_reader_t *r,
-                                        unsigned char *scratch, size_t count, size_t *extra)
+                                        size_t count, size_t *extra)
 {
-    if (fm->nested_read_size_fn == NULL) return crial_take(r, scratch, fm->elem_size * count);
+    if (fm->nested_read_size_fn == NULL) return crial_take(r, NULL, fm->elem_size * count);
     if (count > 0 && r->depth >= CRIAL_MAX_DEPTH) return 0;
     r->depth++;
     for (size_t j = 0; j < count; j++) {
@@ -689,6 +688,28 @@ static inline int crial_read_into_elems(const crial_field_meta_t *fm, crial_read
     return 1;
 }
 
+/* Returns the index of the field holding PTR_ARRAY field i's count: the
+ * earlier basic CRIAL_VALUE entry at count_offset. Returns i itself if there
+ * is none (e.g. the count is a member of a nested struct), which makes every
+ * function fail. */
+static inline size_t crial_count_field(const crial_field_meta_t *fields, size_t i)
+{
+    for (size_t k = 0; k < i; k++) {
+        const crial_field_meta_t *c = &fields[k];
+        if (c->kind == CRIAL_FIELD_INLINE && c->nested_size_fn == NULL &&
+            c->inline_count == 1 && c->offset == fields[i].count_offset) return k;
+    }
+    return i;
+}
+
+/* Reads PTR_ARRAY field i's count from the live object at base. */
+static inline int crial_object_count(const crial_field_meta_t *fields, size_t i,
+                                     const unsigned char *base, size_t *out)
+{
+    if (crial_count_field(fields, i) == i) return 0;
+    return crial_decode_count(&fields[i], base + fields[i].count_offset, out);
+}
+
 static inline size_t crial_size_generic(const crial_field_meta_t *fields, size_t n,
                                         const void *obj, unsigned depth)
 {
@@ -705,7 +726,7 @@ static inline size_t crial_size_generic(const crial_field_meta_t *fields, size_t
 
         case CRIAL_FIELD_PTR_ARRAY: {
             size_t count = 0;
-            if (!crial_read_count(fm, base, &count)) return 0;
+            if (!crial_object_count(fields, i, base, &count)) return 0;
             const unsigned char *arr = crial_get_ptr(fm, base);
             if (count > 0 && arr == NULL) return 0;
             if (!crial_size_elems(fm, arr, count, &total, depth)) return 0;
@@ -742,7 +763,7 @@ static inline int crial_write_generic(const crial_field_meta_t *fields, size_t n
 
         case CRIAL_FIELD_PTR_ARRAY: {
             size_t count = 0;
-            if (!crial_read_count(fm, base, &count)) return 0;
+            if (!crial_object_count(fields, i, base, &count)) return 0;
             const unsigned char *arr = crial_get_ptr(fm, base);
             if (count > 0 && arr == NULL) return 0;
             if (!crial_write_elems(fm, arr, count, w)) return 0;
@@ -764,28 +785,29 @@ static inline int crial_write_generic(const crial_field_meta_t *fields, size_t n
 /* Walks one serialized object and adds to *extra the room its arrays and
  * pointees need beyond sizeof the struct, plus up to elem_align - 1 bytes of
  * alignment padding before each (the real padding depends on where dst ends
- * up). Basic inline fields are copied to `scratch`, an uninitialized object
- * of the struct's type, only so that counts can be read back from it. */
+ * up). at[i] records where field i starts in the input, so that a PTR_ARRAY
+ * can decode its count from there: there is no object to read it from yet. */
 static inline int crial_read_size_generic(const crial_field_meta_t *fields, size_t n,
-                                          void *scratch, crial_reader_t *r, size_t *extra)
+                                          const unsigned char **at, crial_reader_t *r,
+                                          size_t *extra)
 {
-    unsigned char *base = (unsigned char *)scratch;
-
     for (size_t i = 0; i < n; i++) {
         const crial_field_meta_t *fm = &fields[i];
+        at[i] = r->p;
 
         switch (fm->kind) {
         case CRIAL_FIELD_INLINE:
-            if (!crial_read_size_elems(fm, r, base + fm->offset, fm->inline_count, extra)) return 0;
+            if (!crial_read_size_elems(fm, r, fm->inline_count, extra)) return 0;
             break;
 
         case CRIAL_FIELD_PTR_ARRAY: {
+            size_t k = crial_count_field(fields, i);
             size_t count = 0;
-            if (!crial_read_count(fm, base, &count)) return 0;
+            if (k == i || !crial_decode_count(fm, at[k], &count)) return 0;
             if (count == 0) break;
             if (!crial_add_mul(extra, fm->elem_size, count)) return 0;
             if (!crial_add_mul(extra, fm->elem_align - 1, 1)) return 0;
-            if (!crial_read_size_elems(fm, r, NULL, count, extra)) return 0;
+            if (!crial_read_size_elems(fm, r, count, extra)) return 0;
             break;
         }
 
@@ -796,7 +818,7 @@ static inline int crial_read_size_generic(const crial_field_meta_t *fields, size
             if (!present) break;
             if (!crial_add_mul(extra, fm->elem_size, 1)) return 0;
             if (!crial_add_mul(extra, fm->elem_align - 1, 1)) return 0;
-            if (!crial_read_size_elems(fm, r, NULL, 1, extra)) return 0;
+            if (!crial_read_size_elems(fm, r, 1, extra)) return 0;
             break;
         }
         }
@@ -821,7 +843,7 @@ static inline int crial_read_into_generic(const crial_field_meta_t *fields, size
 
         case CRIAL_FIELD_PTR_ARRAY: {
             size_t count = 0;
-            if (!crial_read_count(fm, base, &count)) return 0;
+            if (!crial_object_count(fields, i, base, &count)) return 0;
             unsigned char *arr = NULL;
             if (count > 0) {
                 if (count > SIZE_MAX / fm->elem_size) return 0;
@@ -887,9 +909,9 @@ static inline int crial_read_into_generic(const crial_field_meta_t *fields, size
     }                                                                          \
     static inline __attribute__((unused)) int crial_nested_read_extra_##T(crial_reader_t *r, \
                                                                           size_t *extra) { \
-        T crial_scratch_;                                                      \
+        const unsigned char *crial_at_[sizeof(crial_fields_##T) / sizeof(crial_fields_##T[0])]; \
         return crial_read_size_generic(crial_fields_##T, crial_field_count_##T, \
-                                       &crial_scratch_, r, extra);             \
+                                       crial_at_, r, extra);                   \
     }                                                                          \
     static inline __attribute__((unused)) int crial_nested_read_into_##T(void *dst, \
                                                                          crial_reader_t *r, \
