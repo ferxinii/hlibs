@@ -11,18 +11,18 @@
 
 #include <stdio.h>
 
+#define COUNT_LINES_BUF_SIZE 2048
 static inline int count_lines(FILE *file)
 {
-    const int BUF_SIZE = 2048;
-    char buf[BUF_SIZE];
+    char buf[COUNT_LINES_BUF_SIZE];
     int counter = 0;
     while(1) {
-        int nread = fread(buf, 1, BUF_SIZE, file);
+        int nread = fread(buf, 1, COUNT_LINES_BUF_SIZE, file);
         if (ferror(file)) return -1;
 
         for(int ii=0; ii<nread; ii++) if (buf[ii] == '\n') counter++;
 
-        if (nread < BUF_SIZE && feof(file)) {
+        if (nread < COUNT_LINES_BUF_SIZE && feof(file)) {
             if (nread > 0 && buf[nread - 1] != '\n') counter++;
             break; 
         }

@@ -35,7 +35,7 @@ typedef struct hash_entry {
     /* [ key bytes ][ padding ][ value bytes ]  */
 } s_hash_entry;
 
-typedef struct hash_table {
+typedef struct hash_table { 
     s_hash_entry **buckets;  /* Array of linked lists */
     size_t nbuckets;
 
@@ -64,6 +64,7 @@ static inline void hash_free(s_hash_table *ht);
 static inline void *hash_get(s_hash_table *ht, const void *key);  /* ptr to value (void*) if FOUND, NULL if NOT FOUND */
 static inline int hash_insert(s_hash_table *ht, const void *key, const void *value);  /* -1 DUPLICATE, 0 ERROR, 1 OK */
 static inline void *hash_get_or_create(s_hash_table *ht, const void *key);  /* ptr to value (void*) if OK, null if ERROR. If created, initializes entry to 0. */
+static inline void hash_to_array(s_hash_table *ht, void *out);
 
 
 
@@ -268,6 +269,21 @@ static inline void *hash_get_or_create(s_hash_table *ht, const void *key)
 
     return entry_value(ht, e);
 }
+
+static inline void hash_to_array(s_hash_table *ht, void *out)
+{
+    for (size_t k=0, b=0; b<ht->nbuckets; b++) {
+        s_hash_entry *e = ht->buckets[b];
+
+        while (e) {
+            void *value = (char*)e + ht->value_offset;
+            memcpy((char*)out + k * ht->value_size, value, ht->value_size);
+            k++;
+            e = e->next;
+        }
+    }
+}
+
 
 #endif
 

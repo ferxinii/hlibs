@@ -19,7 +19,7 @@
 
 
 
-typedef struct random_context {  /* Ignore contents, implementation details */
+typedef struct random_contxt {  /* Ignore contents, implementation details */
     uint64_t XOSHIRO256_state[4];      
 
     /* Normal distribution algorithm generates two samples each time, so we cache them */
@@ -31,7 +31,8 @@ typedef struct random_context {  /* Ignore contents, implementation details */
 
 /* INTERFACE */
 static inline s_random_context random_initialize(uint64_t seed);
-static inline void random_initialize_threads(uint64_t seed, int N_MPI, int N_OMP, s_random_context out[N_MPI*N_OMP]);
+static inline void random_initialize_threads(uint64_t seed, int N_MPI, int N_OMP,
+                                             s_random_context out[N_MPI*N_OMP]);
 static inline uint64_t random_uniform_range_u64(s_random_context *ctx, uint64_t N);  /* [0,N) */
 static inline double random_uniform_double(s_random_context *ctx);  /* [0,1) */
 static inline double random_normal(s_random_context *ctx, double mean, double std);
@@ -129,7 +130,8 @@ static inline s_random_context random_initialize(uint64_t seed)
     return out;
 }
 
-static inline void random_initialize_threads(uint64_t seed, int N_MPI, int N_OMP, s_random_context out[N_MPI*N_OMP])
+static inline void random_initialize_threads(uint64_t seed, int N_MPI, int N_OMP,
+                                             s_random_context out[N_MPI*N_OMP])
 {
     assert(N_MPI > 0 && N_OMP > 0);
 
