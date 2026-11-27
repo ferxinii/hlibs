@@ -9,7 +9,7 @@
  *  - The macros use two C23 features (__VA_OPT__ and empty {});
  *    only -Wpedantic below C23 warns about them.
  *    Tested on macOS (clang 17): default, -std=c11, -std=c17 and -std=c2x.
- *  - gnuplot (with the pngcairo and pdfcairo terminals) in PATH. Videos also need ffmpeg.
+ *  - gnuplot (with the pngcairo and pdfcairo terminals) in PATH. Videos and GIFs also need ffmpeg.
  *
  *  Linux with a strict -std=cXX, not gnuXX (NOT TESTED, Claude's recommendation): glibc hides the
  *  POSIX functions above in strict modes, so define this before ANY #include:
@@ -50,6 +50,7 @@
         gplot_draw_2d(v, 100, x, y);
     }
     gplot_end(v);
+    // GPLOT_GIF_2D / GPLOT_GIF_3D work the same and write an animated GIF ("anim.gif")
 */
 
 
@@ -62,10 +63,12 @@ typedef struct gplot s_gplot;  // Interface to gnuplot
 typedef enum gplot_plot {
     GPLOT_PNG_2D,
     GPLOT_PDF_2D,
-    GPLOT_VIDEO_2D,
+    GPLOT_VIDEO_2D,       // .mp4 (H.264)
+    GPLOT_GIF_2D,         // animated GIF, one palette for all frames
     GPLOT_PNG_3D,
     GPLOT_PDF_3D,
-    GPLOT_VIDEO_3D
+    GPLOT_VIDEO_3D,
+    GPLOT_GIF_3D
 } e_gplot_plot;
 
 typedef struct gplot_conf {  // Zero fields get defaults: 800x600, font 12, 24 fps, layout 1x1
@@ -120,9 +123,9 @@ typedef struct gplot_style {  // Zero / NULL fields are not emitted, so gnuplot'
 // void gplot_config(s_gplot *g, const char *cmd, ...);
 // void gplot_next_subplot(s_gplot *g, const char *cmd, ...);
 
-// VIDEO
+// VIDEO AND GIF
 // void gplot_next_frame(s_gplot *g, const char *cmd, ...);  // Not before the first frame
-// void gplot_video_to_gif(const char *file_video, const char *file_gif, const int size[2], int framerate);
+// A GIF's palette is computed from all frames, so ffmpeg holds them all in memory until gplot_end.
 
 // DRAW: GENERIC
 // void gplot_draw_command(s_gplot *g, const char *command);  // Raw plot clause, ex: "t, sin(t) w l notitle"
@@ -140,6 +143,12 @@ typedef struct gplot_style {  // Zero / NULL fields are not emitted, so gnuplot'
 // void gplot_draw_sphere_3d(s_gplot *g, double x, double y, double z, double r, ...style);
 // void gplot_draw_solid_triangle_3d(s_gplot *g, const double v0[3], const double v1[3], const double v2[3], ...style);  // (fixed style)
 // void gplot_draw_polytope_3d(s_gplot *g, int N, const double x[N], const double y[N], const double z[N], ...style);  // (fixed style)
+// void gplot_draw_polygons_3d(s_gplot *g, int N_polys, const int offset[N_polys+1],
+//                             const double x[], const double y[], const double z[],
+//                             const unsigned rgb[N_polys], ...style);  // (fixed style)
+//      Many polygons in one clause (fast). Polygon i has vertices offset[i] .. offset[i+1]-1.
+//      rgb: one 0xRRGGBB fill color per polygon, or NULL for a single color (.color).
+//      For opaque, correctly hidden faces: gplot_config(g, "set pm3d depthorder", "set style fill solid 1 border lc 'black'")
 
 // (fixed style): the data only fits one style, so .with is ignored with a warning
 
@@ -182,13 +191,14 @@ typedef struct gplot_style {  // Zero / NULL fields are not emitted, so gnuplot'
         gplot_draw_solid_triangle_3d_impl(g, v0, v1, v2, (s_gplot_style){ __VA_ARGS__ })
 #define gplot_draw_polytope_3d(g, N, x, y, z, ...) \
         gplot_draw_polytope_3d_impl(g, N, x, y, z, (s_gplot_style){ __VA_ARGS__ })
+#define gplot_draw_polygons_3d(g, N_polys, offset, x, y, z, rgb, ...) \
+        gplot_draw_polygons_3d_impl(g, N_polys, offset, x, y, z, rgb, (s_gplot_style){ __VA_ARGS__ })
 
 static inline s_gplot *gplot_start_impl(e_gplot_plot type, const char *file_name, s_gplot_conf conf);
 static inline void gplot_end(s_gplot *interface);
 static inline void gplot_config_impl(s_gplot *interface, ...);
 static inline void gplot_next_subplot_impl(s_gplot *interface, ...);
 static inline void gplot_next_frame_impl(s_gplot *interface, ...);
-static inline void gplot_video_to_gif(const char *file_video, const char *file_gif, const int size[2], int framerate);
 
 static inline void gplot_draw_command(s_gplot *interface, const char *command);
 static inline void gplot_draw_file_impl(s_gplot *interface, const char *file,
@@ -218,6 +228,9 @@ static inline void gplot_draw_solid_triangle_3d_impl(s_gplot *interface,
 static inline void gplot_draw_polytope_3d_impl(s_gplot *interface,
                                                int N, const double x[N], const double y[N], const double z[N],
                                                s_gplot_style style);
+static inline void gplot_draw_polygons_3d_impl(s_gplot *interface, int N_polys, const int offset[],
+                                               const double x[], const double y[], const double z[],
+                                               const unsigned rgb[], s_gplot_style style);
 
 
 /* ---------------------------------
@@ -241,7 +254,8 @@ struct gplot {
     e_gplot_plot type;
     int dim;
     const char *terminal;
-    bool is_video;
+    bool is_video;        // Also true for GIFs: frames go through ffmpeg
+    bool is_gif;
 
     char *file_name;
     int font_size;
@@ -260,6 +274,7 @@ struct gplot {
     size_t cmd_log_len;
     size_t *cmd_sent;     // Per worker: how much of cmd_log it has received
 
+    bool in_multiplot;    // "set multiplot" sent for the current frame
     int N_items;
     FILE *plot_cmd; 
     char *plot_cmd_buf;
@@ -451,9 +466,20 @@ static inline bool gplot_sync_cmds(s_gplot *interface)
 }
 
 
+static inline void gplot_open_multiplot(s_gplot *interface)
+{   // The frame's multiplot opens at its first plot, after the pending commands. gnuplot undoes
+    // some settings (margins) made inside a multiplot at "unset multiplot", so commands given
+    // before a frame's first plot must reach gnuplot outside it, on every worker alike
+    if (interface->in_multiplot) return;
+    fprintf(interface->pipe, "set multiplot layout %d,%d\n", interface->layout[0], interface->layout[1]);
+    interface->in_multiplot = true;
+}
+
+
 static inline bool gplot_flush_plot(s_gplot *interface)
 {   // Sends "plot <clauses>" to gnuplot, after any pending commands, and empties the clause buffer
     if (!gplot_sync_cmds(interface)) return false;
+    gplot_open_multiplot(interface);
     const char *keyword = (interface->dim == 2) ? "plot " : "splot ";
 
     if (interface->N_items == 0) {  // Empty frame: one transparent point, so axes and title still exist
@@ -501,20 +527,13 @@ static inline bool gplot_set_frame_output(s_gplot *interface)
 }
 
 
-static inline void gplot_frame_begin(s_gplot *interface)
-{
-    gplot_sync_cmds(interface);  // A parallel worker catches up before its frame starts
-    fprintf(interface->pipe, "set multiplot layout %d,%d\n",
-            interface->layout[0], interface->layout[1]);
-}
-
-
 static inline void gplot_frame_end(s_gplot *interface)
 {
     if (!gplot_flush_plot(interface)) {
         fprintf(stderr, "gplot ERROR: gplot_frame_end\n");
     }
     gplot_pipe_and_newline(interface->pipe, "unset multiplot");
+    interface->in_multiplot = false;
 }
 
 
@@ -562,6 +581,8 @@ static inline bool gplot_set_type(s_gplot *interface, e_gplot_plot type)
         case GPLOT_PDF_3D:   { interface->terminal = "pdfcairo"; interface->dim = 3; interface->is_video = false; break; }
         case GPLOT_VIDEO_2D: { interface->terminal = "pngcairo"; interface->dim = 2; interface->is_video = true;  break; }
         case GPLOT_VIDEO_3D: { interface->terminal = "pngcairo"; interface->dim = 3; interface->is_video = true;  break; }
+        case GPLOT_GIF_2D:   { interface->terminal = "pngcairo"; interface->dim = 2; interface->is_video = true;  interface->is_gif = true; break; }
+        case GPLOT_GIF_3D:   { interface->terminal = "pngcairo"; interface->dim = 3; interface->is_video = true;  interface->is_gif = true; break; }
         default: { fprintf(stderr, "gplot ERROR: UNIMPLEMENTED TYPE\n"); return false; }
     }
     return true;
@@ -587,14 +608,21 @@ static inline bool gplot_make_frames_dir(s_gplot *interface)
 }
 
 
+static inline const char *gplot_ffmpeg_encoder(const s_gplot *interface)
+{   // GIF: one palette computed from all frames; video: H.264
+    return interface->is_gif
+        ? "-filter_complex \"split[a][b];[a]palettegen[p];[b][p]paletteuse\" -loop 0"
+        : "-pix_fmt yuv420p -c:v libx264 -crf 18";
+}
+
+
 static inline bool gplot_set_ffmpeg_output(s_gplot *interface)
 {   // Serial video: gnuplot writes every PNG into one ffmpeg process
     char cmd[1024];
     int o = snprintf(cmd, sizeof(cmd),
                      "| ffmpeg -y -loglevel error "
-                     "-f png_pipe -r %d -i pipe: "
-                     "-pix_fmt yuv420p -c:v libx264 -crf 18 \"%s\"",
-                     interface->framerate, interface->file_name);
+                     "-f png_pipe -r %d -i pipe: %s \"%s\"",
+                     interface->framerate, gplot_ffmpeg_encoder(interface), interface->file_name);
     if (o < 0 || (size_t)o >= sizeof(cmd)) {
         fprintf(stderr, "gplot ERROR: ffmpeg command too long\n");
         return false;
@@ -637,8 +665,6 @@ static inline s_gplot *gplot_start_impl(e_gplot_plot type, const char *file_name
     else if (out->video_parallel_threads > 0) ok = gplot_make_frames_dir(out) && gplot_set_frame_output(out);
     else                                      ok = gplot_set_ffmpeg_output(out);
     if (!ok) goto error;
-
-    gplot_frame_begin(out);
 
     return out;
 
@@ -716,8 +742,6 @@ static inline void gplot_next_frame_impl(s_gplot *interface, ...)
         fprintf(stderr, "gplot ERROR: could not hand frame %d to a worker\n", interface->frames_N);  
     }
 
-    gplot_frame_begin(interface);
-
     va_list ap;
     va_start(ap, interface);
     gplot_pipe_config_vargs(interface->cmd_log, ap);
@@ -729,8 +753,8 @@ static inline void gplot_frames_to_video(s_gplot *interface)
 {
     char buff[1024];
     snprintf(buff, 1024,
-             "ffmpeg -y -loglevel error -framerate %d -i \"%s/frame_%%05d.png\" -pix_fmt yuv420p -c:v libx264 -crf 18 \"%s\"",
-             interface->framerate, interface->frames_dir, interface->file_name);
+             "ffmpeg -y -loglevel error -framerate %d -i \"%s/frame_%%05d.png\" %s \"%s\"",
+             interface->framerate, interface->frames_dir, gplot_ffmpeg_encoder(interface), interface->file_name);
     system(buff);
 }
 
@@ -757,14 +781,6 @@ static inline void gplot_end(s_gplot *interface)
     }
 
     gplot_free(interface);
-}
-
-
-static inline void gplot_video_to_gif(const char *file_video, const char *file_gif, const int size[2], int framerate)
-{
-      char command_mp4_to_gif[1024];
-      snprintf(command_mp4_to_gif, 1024, "ffmpeg -loglevel error -i %s -vf \"fps=%d,scale=%d:%d:flags=lanczos\" -gifflags +transdiff -y %s 2>&1", file_video, framerate, size[0], size[1], file_gif);
-      system(command_mp4_to_gif);
 }
 
 
@@ -965,6 +981,41 @@ static inline void gplot_draw_polytope_3d_impl(s_gplot *interface,
     gplot_end_datablock(interface, style, "polygons");
 }
 
+
+
+static inline void gplot_draw_polygons_3d_impl(s_gplot *interface, int N_polys, const int offset[],
+                                               const double x[], const double y[], const double z[],
+                                               const unsigned rgb[], s_gplot_style style)
+{   // One datablock, polygons separated by blank lines; per-polygon color in column 4
+    if (!gplot_ok(interface)) return;
+    if (!gplot_is3d(interface)) return;
+    if (N_polys <= 0) return;
+    gplot_ignore_with(&style, "gplot_draw_polygons_3d");
+
+    gplot_begin_datablock(interface);
+    for (int i=0; i<N_polys; i++) {
+        for (int k=offset[i]; k<offset[i+1]; k++) {
+            fprintf(interface->pipe, GPLOT_DBL_FMT " " GPLOT_DBL_FMT " " GPLOT_DBL_FMT, x[k], y[k], z[k]);
+            if (rgb) fprintf(interface->pipe, " %u", rgb[i] & 0xFFFFFFu);
+            fputc('\n', interface->pipe);
+        }
+        fputc('\n', interface->pipe);
+    }
+    gplot_pipe_and_newline(interface->pipe, "EOD");
+
+    int N = gplot_begin_clause(interface);
+    fprintf(interface->plot_cmd, "$gplot_%d u 1:2:3%s", N, rgb ? ":4" : "");
+    // gnuplot wants: w polygons <fill style (.extra)> fc <color> title. Polygons take a
+    // fill color (fc), not a line color (lc), and fc is rejected before the fill style.
+    FILE *out = interface->plot_cmd;
+    fputs(" w polygons", out);
+    if (style.lw > 0) fprintf(out, " lw %g", style.lw);
+    if (style.extra)  fprintf(out, " %s", style.extra);
+    if (rgb)                fputs(" fc rgb variable", out);
+    else if (style.color)   fprintf(out, " fc rgb \"%s\"", style.color);
+    if (style.title) fprintf(out, " title \"%s\"", style.title);
+    else             fputs(" notitle", out);
+}
 
 #endif
 
